@@ -86,13 +86,26 @@ jobs:
             echo "org.gradle.parallel=false" >> gradle.properties
           fi
           cat gradle.properties
+      - name: Restore signing keystore
+        id: ks
+        uses: actions/cache@v4
+        with:
+          path: TMessagesProj/release.keystore
+          key: nagram-keystore-v1
+      - name: Create signing keystore
+        if: steps.ks.outputs.cache-hit != 'true'
+        run: |
+          rm -f TMessagesProj/release.keystore
+          keytool -genkeypair -keystore TMessagesProj/release.keystore -storetype PKCS12 \
+            -storepass nagramwp123 -keypass nagramwp123 -alias nagramwp \
+            -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Nagram WARP"
       - name: Canary Build
         env:
           COMMIT_ID: ${{ github.event.head_commit.id }}
           RAW_PROPS: ${{ secrets.LOCAL_PROPERTIES }}
           NATIVE_TARGET: arm64-v8a
         run: |
-          export LOCAL_PROPERTIES=$(printf '%s' "$RAW_PROPS" | base64 -w0)
+          export LOCAL_PROPERTIES=$(printf '%s\nKEYSTORE_PASS=nagramwp123\nALIAS_NAME=nagramwp\nALIAS_PASS=nagramwp123\n' "$RAW_PROPS" | base64 -w0)
           export BUILD_TIMESTAMP=$(date +%s)
           ./gradlew TMessagesProj:assembleNormalStaging
       - name: Publish APK to GitHub Release
