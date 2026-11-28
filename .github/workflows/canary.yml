@@ -109,6 +109,22 @@ jobs:
             echo "org.gradle.parallel=false" >> gradle.properties
           fi
           cat gradle.properties
+      - name: Change app package name
+        run: |
+          NEW=fork.risin42.nagramwp
+          sed -i "s/^APP_PACKAGE=.*/APP_PACKAGE=$NEW/" gradle.properties
+          grep APP_PACKAGE gradle.properties
+          python3 - "$NEW" << 'PY'
+          import json, sys, copy
+          p = 'TMessagesProj/google-services.json'
+          new = sys.argv[1]
+          d = json.load(open(p))
+          c = copy.deepcopy(d['client'][0])
+          c['client_info']['android_client_info']['package_name'] = new
+          d['client'].append(c)
+          json.dump(d, open(p, 'w'), indent=2)
+          print('google-services.json now has', len(d['client']), 'clients')
+          PY
       - name: Restore signing keystore
         id: ks
         uses: actions/cache@v4
