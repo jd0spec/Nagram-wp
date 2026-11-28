@@ -14088,6 +14088,11 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                 io.dismiss();
                 presentFragment(new ProxyListActivity());
             });
+            proxyMenuSubItem.setOnLongClickListener(v -> {
+                io.dismiss();
+                presentFragment(new WarpSettingsActivity());
+                return true;
+            });
 
             final SharedPreferences preferences = ApplicationLoader.applicationContext
                     .getSharedPreferences("mainconfig", Activity.MODE_PRIVATE);
