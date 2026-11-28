@@ -62,6 +62,29 @@ jobs:
         with:
           # ndk must match ndkVersion in the root build.gradle
           packages: "build-tools;36.0.0 ndk;27.2.12479018 platforms;android-36"
+      # WARP helper (usque 4.2.1, same build as Gecko Browser). Built once, then kept in the cache.
+      # To force a fresh build of it, change "v1" in the key to "v2".
+      - name: Restore WARP helper
+        id: warp
+        uses: actions/cache@v4
+        with:
+          path: TMessagesProj/src/main/jniLibs/arm64-v8a/libusque.so
+          key: warp-helper-v1-usque-4.2.1
+      - uses: actions/setup-go@v5
+        if: steps.warp.outputs.cache-hit != 'true'
+        with:
+          go-version: stable
+      - name: Build WARP helper
+        if: steps.warp.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          BIN="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          OUT="$GITHUB_WORKSPACE/TMessagesProj/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$OUT"
+          export CGO_ENABLED=1 GOOS=android GOARCH=arm64 CC="$BIN/aarch64-linux-android30-clang"
+          git clone --depth 1 --branch v4.2.1 https://github.com/Diniboy1123/usque.git /tmp/usque
+          (cd /tmp/usque && go build -trimpath -buildmode=pie -ldflags "-s -w" -o "$OUT/libusque.so" .)
+          ls -l "$OUT"
       - name: Set up Python (Chaquopy bridge source build)
         uses: actions/setup-python@v5
         with:
