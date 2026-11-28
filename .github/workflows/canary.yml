@@ -79,6 +79,7 @@ jobs:
         env:
           COMMIT_ID: ${{ github.event.head_commit.id }}
           RAW_PROPS: ${{ secrets.LOCAL_PROPERTIES }}
+          NATIVE_TARGET: arm64-v8a
         run: |
           export LOCAL_PROPERTIES=$(printf '%s' "$RAW_PROPS" | base64 -w0)
           export BUILD_TIMESTAMP=$(date +%s)
