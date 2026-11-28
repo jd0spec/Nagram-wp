@@ -78,8 +78,9 @@ jobs:
       - name: Canary Build
         env:
           COMMIT_ID: ${{ github.event.head_commit.id }}
+          RAW_PROPS: ${{ secrets.LOCAL_PROPERTIES }}
         run: |
-          export LOCAL_PROPERTIES="${{ secrets.LOCAL_PROPERTIES }}"
+          export LOCAL_PROPERTIES=$(printf '%s' "$RAW_PROPS" | base64 -w0)
           export BUILD_TIMESTAMP=$(date +%s)
           ./gradlew TMessagesProj:assembleNormalStaging
       - name: Publish APK to GitHub Release
