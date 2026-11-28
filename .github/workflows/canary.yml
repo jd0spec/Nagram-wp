@@ -73,6 +73,11 @@ jobs:
           if [ $MEMORY_GB -ge 12 ]; then
             sed -i '/^org\.gradle\.jvmargs=/d' gradle.properties
             echo "org.gradle.jvmargs=-Xmx8G -XX:MaxMetaspaceSize=2G -XX:+UseParallelGC -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8" >> gradle.properties
+          else
+            sed -i '/^org\.gradle\.jvmargs=/d' gradle.properties
+            echo "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8" >> gradle.properties
+            echo "org.gradle.workers.max=2" >> gradle.properties
+            echo "org.gradle.parallel=false" >> gradle.properties
           fi
           cat gradle.properties
       - name: Canary Build
