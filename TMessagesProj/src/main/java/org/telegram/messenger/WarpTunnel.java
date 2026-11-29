@@ -1,5 +1,7 @@
 package org.telegram.messenger;
 
+import android.app.Activity;
+import android.app.Application;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
@@ -8,6 +10,7 @@ import android.net.NetworkCapabilities;
 import android.net.NetworkInfo;
 import android.net.NetworkRequest;
 import android.os.Handler;
+import android.os.Bundle;
 import android.os.Looper;
 
 import org.json.JSONObject;
@@ -97,6 +100,7 @@ public class WarpTunnel {
     private static int failCount;
     private static int gen;
     private static boolean watching;
+    private static boolean lifecycleHooked;
     private static final Runnable APPLY = () -> {
         if (appContext != null) {
             apply(appContext);
@@ -178,6 +182,9 @@ public class WarpTunnel {
         if (!isEnabled(ctx)) {
             return "Off";
         }
+        if (isClosed(ctx)) {
+            return "Closed, starts when the app is opened";
+        }
         if (isPauseOnVpn(ctx) && vpnActive(ctx)) {
             return "Paused, a VPN is on";
         }
@@ -207,12 +214,74 @@ public class WarpTunnel {
         return "Nothing to report yet.";
     }
 
+    private static boolean isClosed(Context ctx) {
+        return prefs(ctx).getBoolean("closed", false);
+    }
+
+    /** The Close button: stops WARP and switches its proxy off for good, until the app is opened again. */
+    public static synchronized void closeAll(Context ctx) {
+        prefs(ctx).edit().putBoolean("closed", true).commit();
+        stopTunnel();
+        try {
+            if (ApplicationLoader.applicationContext != null) {
+                SharedConfig.loadProxyList();
+                if (isOurs(ctx, SharedConfig.currentProxy)) {
+                    MessagesController.getGlobalMainSettings().edit().putBoolean("proxy_enabled", false).commit();
+                }
+            }
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+    }
+
+    /** Once the user opens the app again, WARP may start again after a Close. */
+    private static void hookLifecycle(Context app) {
+        if (lifecycleHooked || !(app instanceof Application)) {
+            return;
+        }
+        lifecycleHooked = true;
+        ((Application) app).registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
+            @Override
+            public void onActivityResumed(Activity activity) {
+                if (appContext != null && isClosed(appContext)) {
+                    prefs(appContext).edit().putBoolean("closed", false).apply();
+                    apply(appContext);
+                }
+            }
+
+            @Override
+            public void onActivityCreated(Activity activity, Bundle savedInstanceState) {
+            }
+
+            @Override
+            public void onActivityStarted(Activity activity) {
+            }
+
+            @Override
+            public void onActivityPaused(Activity activity) {
+            }
+
+            @Override
+            public void onActivityStopped(Activity activity) {
+            }
+
+            @Override
+            public void onActivitySaveInstanceState(Activity activity, Bundle outState) {
+            }
+
+            @Override
+            public void onActivityDestroyed(Activity activity) {
+            }
+        });
+    }
+
     // ----------------------------------------------------------------- control
 
     /** Called once when the app starts. */
     public static synchronized void start(Context ctx) {
         Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
         appContext = app;
+        hookLifecycle(app);
         watchNetworks(app);
         apply(app);
     }
@@ -221,7 +290,7 @@ public class WarpTunnel {
     public static synchronized void apply(Context ctx) {
         Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
         appContext = app;
-        boolean wanted = isEnabled(app) && !(isPauseOnVpn(app) && vpnActive(app));
+        boolean wanted = isEnabled(app) && !isClosed(app) && !(isPauseOnVpn(app) && vpnActive(app));
         if (wanted) {
             if (running) {
                 if (isAutoProxy(app)) {
@@ -239,6 +308,7 @@ public class WarpTunnel {
             waitingNet = false;
             stopTunnel();
             setProxy(false);
+            WarpService.ensure(app, false);
         }
     }
 
@@ -530,6 +600,7 @@ public class WarpTunnel {
         lastFailure = "";
         running = true;
         starting = false;
+        WarpService.ensure(ctx, true);
         if (isAutoProxy(ctx)) {
             setProxy(true);
         }
