@@ -183,7 +183,7 @@ public class WarpTunnel {
             return "Off";
         }
         if (isClosed(ctx)) {
-            return "Closed, starts when the app is opened";
+            return "Closed";
         }
         if (isPauseOnVpn(ctx) && vpnActive(ctx)) {
             return "Paused, a VPN is on";
@@ -203,6 +203,9 @@ public class WarpTunnel {
 
     /** Longer text: the way in use, or the last problem. */
     public static String detailText(Context ctx) {
+        if (isClosed(ctx)) {
+            return "WARP was closed with the Close button in its notification. It starts again when you open the app.";
+        }
         if (running) {
             int w = wayIdx;
             return "Way in use: " + (w >= 0 && w < WAYS.length ? WAYS[w].label : "?") + ". Local port " + port + ".";
@@ -234,6 +237,16 @@ public class WarpTunnel {
         }
     }
 
+    /** The user is looking at the app, so a Close is undone and WARP may start again. */
+    public static synchronized void userOpened(Context ctx) {
+        Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        appContext = app;
+        if (isClosed(app)) {
+            prefs(app).edit().putBoolean("closed", false).apply();
+            apply(app);
+        }
+    }
+
     /** Once the user opens the app again, WARP may start again after a Close. */
     private static void hookLifecycle(Context app) {
         if (lifecycleHooked || !(app instanceof Application)) {
@@ -243,9 +256,8 @@ public class WarpTunnel {
         ((Application) app).registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
             @Override
             public void onActivityResumed(Activity activity) {
-                if (appContext != null && isClosed(appContext)) {
-                    prefs(appContext).edit().putBoolean("closed", false).apply();
-                    apply(appContext);
+                if (appContext != null) {
+                    userOpened(appContext);
                 }
             }
 
