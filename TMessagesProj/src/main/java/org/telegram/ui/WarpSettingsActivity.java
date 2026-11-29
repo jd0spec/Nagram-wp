@@ -40,7 +40,7 @@ public class WarpSettingsActivity extends BaseFragment {
     private int headerRow;
     private int enableRow;
     private int statusRow;
-    private int shadow1Row;
+    private int detailRow;
     private int connectionHeaderRow;
     private int modeRow;
     private int modeInfoRow;
@@ -66,6 +66,7 @@ public class WarpSettingsActivity extends BaseFragment {
         public void run() {
             if (listAdapter != null && statusRow >= 0) {
                 listAdapter.notifyItemChanged(statusRow);
+                listAdapter.notifyItemChanged(detailRow);
             }
             AndroidUtilities.runOnUIThread(this, 1000);
         }
@@ -112,7 +113,7 @@ public class WarpSettingsActivity extends BaseFragment {
         headerRow = rowCount++;
         enableRow = rowCount++;
         statusRow = rowCount++;
-        shadow1Row = rowCount++;
+        detailRow = rowCount++;
         connectionHeaderRow = rowCount++;
         modeRow = rowCount++;
         modeInfoRow = rowCount++;
@@ -301,7 +302,9 @@ public class WarpSettingsActivity extends BaseFragment {
                 }
                 case VIEW_TYPE_INFO: {
                     TextInfoPrivacyCell cell = (TextInfoPrivacyCell) holder.itemView;
-                    if (position == modeInfoRow) {
+                    if (position == detailRow) {
+                        cell.setText(WarpTunnel.detailText(ctx));
+                    } else if (position == modeInfoRow) {
                         cell.setText("Automatic tries every way, UDP first. Tap Connection to pick UDP only or TCP only, or tick ways below. WARP then tries only the ticked ones. Changing a setting reconnects WARP.");
                     } else if (position == telegramInfoRow) {
                         cell.setText("Telegram connects directly while a phone-wide VPN is on (if Pause is on), and through WARP the rest of the time.");
@@ -372,7 +375,7 @@ public class WarpSettingsActivity extends BaseFragment {
 
         @Override
         public int getItemViewType(int position) {
-            if (position == shadow1Row || position == shadow2Row) {
+            if (position == shadow2Row) {
                 return VIEW_TYPE_SHADOW;
             } else if (position == statusRow || position == modeRow || position == resetRow) {
                 return VIEW_TYPE_TEXT_SETTING;
