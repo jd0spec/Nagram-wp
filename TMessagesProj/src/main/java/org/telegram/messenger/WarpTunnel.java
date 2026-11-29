@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.NetworkInfo;
 import android.net.NetworkRequest;
 import android.os.Handler;
 import android.os.Looper;
@@ -18,7 +19,10 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -27,13 +31,13 @@ import java.util.List;
 
 /**
  * Runs Cloudflare WARP (the "usque" program, shipped as libusque.so) as a local SOCKS5 server
- * on 127.0.0.1:10808 and, if wanted, adds and switches on the matching Telegram proxy.
- * Same approach as Gecko Browser's Warp.kt.
+ * and, if wanted, adds and switches on the matching Telegram proxy.
+ * Same approach as Gecko Browser's Warp.kt: every try uses its own free local port.
  */
 public class WarpTunnel {
 
-    /** Fixed on purpose: the Telegram proxy entry points at it once and for all. */
-    public static final int PORT = 10808;
+    /** Port used by the first version of this code; still recognised as ours. */
+    private static final int LEGACY_PORT = 10808;
 
     private static final class Way {
         final boolean udp;
@@ -85,7 +89,12 @@ public class WarpTunnel {
     private static Process proc;
     private static volatile boolean running;
     private static volatile boolean starting;
-    private static volatile String via = "";
+    private static volatile boolean waitingNet;
+    /** Local port of the working tunnel; 0 when there is none. */
+    private static volatile int port;
+    private static volatile int wayIdx = -1;
+    private static volatile String lastFailure = "";
+    private static int failCount;
     private static int gen;
     private static boolean watching;
     private static final Runnable APPLY = () -> {
@@ -107,6 +116,7 @@ public class WarpTunnel {
 
     public static void setEnabled(Context ctx, boolean v) {
         prefs(ctx).edit().putBoolean("enabled", v).apply();
+        failCount = 0;
         apply(ctx);
     }
 
@@ -172,12 +182,29 @@ public class WarpTunnel {
             return "Paused, a VPN is on";
         }
         if (running) {
-            return via.isEmpty() ? "Connected" : "Connected (" + via + ")";
+            int w = wayIdx;
+            return w >= 0 && w < WAYS.length ? "Connected (" + (WAYS[w].udp ? "UDP" : "TCP") + ")" : "Connected";
         }
         if (starting) {
             return "Connecting...";
         }
+        if (waitingNet) {
+            return "Waiting for network";
+        }
         return "Not connected";
+    }
+
+    /** Longer text: the way in use, or the last problem. */
+    public static String detailText(Context ctx) {
+        if (running) {
+            int w = wayIdx;
+            return "Way in use: " + (w >= 0 && w < WAYS.length ? WAYS[w].label : "?") + ". Local port " + port + ".";
+        }
+        String f = lastFailure;
+        if (f != null && !f.isEmpty()) {
+            return "Last problem: " + f;
+        }
+        return "Nothing to report yet.";
     }
 
     // ----------------------------------------------------------------- control
@@ -201,9 +228,15 @@ public class WarpTunnel {
                     setProxy(true);
                 }
             } else if (!starting) {
-                startTunnel(app);
+                if (hasNetwork(app)) {
+                    waitingNet = false;
+                    startTunnel(app);
+                } else {
+                    waitingNet = true;
+                }
             }
         } else {
+            waitingNet = false;
             stopTunnel();
             setProxy(false);
         }
@@ -212,18 +245,19 @@ public class WarpTunnel {
     /** Stops and starts again, so changed settings take effect. */
     public static synchronized void restart(Context ctx) {
         stopTunnel();
+        failCount = 0;
         apply(ctx);
     }
 
     /** Forgets the free account; a new one is made on the next start. */
     public static synchronized void resetAccount(Context ctx) {
         stopTunnel();
-        File dir = new File(ctx.getFilesDir(), "warp");
-        File conf = new File(dir, "config.json");
+        File conf = new File(new File(ctx.getFilesDir(), "warp"), "config.json");
         if (conf.exists()) {
             conf.delete();
         }
         prefs(ctx).edit().remove("way").apply();
+        failCount = 0;
         apply(ctx);
     }
 
@@ -235,6 +269,7 @@ public class WarpTunnel {
                 launch(app, my);
             } catch (Throwable e) {
                 FileLog.e(e);
+                lastFailure = String.valueOf(e);
             } finally {
                 if (gen == my) {
                     starting = false;
@@ -247,7 +282,8 @@ public class WarpTunnel {
         gen++;
         starting = false;
         running = false;
-        via = "";
+        port = 0;
+        wayIdx = -1;
         Process p;
         synchronized (WarpTunnel.class) {
             p = proc;
@@ -261,7 +297,20 @@ public class WarpTunnel {
         }
     }
 
-    // ------------------------------------------------------------- VPN watcher
+    // ------------------------------------------------------------- network watcher
+
+    private static boolean hasNetwork(Context ctx) {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) {
+                return true;
+            }
+            NetworkInfo ni = cm.getActiveNetworkInfo();
+            return ni != null && ni.isConnected();
+        } catch (Throwable e) {
+            return true;
+        }
+    }
 
     private static boolean vpnActive(Context ctx) {
         try {
@@ -313,13 +362,31 @@ public class WarpTunnel {
 
     // ------------------------------------------------------------ Telegram proxy
 
-    private static boolean isOurs(SharedConfig.ProxyInfo info) {
-        return info != null && info.settings != null && info.settings.getPort() == PORT
-                && "127.0.0.1".equals(info.settings.getAddress());
+    private static ProxySettings proxySettingsFor(int p) {
+        return ProxySettings.builder()
+                .setAddress("127.0.0.1")
+                .setPort(p)
+                .setUser("")
+                .setPassword("")
+                .setSecret("")
+                .setType(ProxySettings.Type.SOCKS5)
+                .build();
     }
 
-    /** Adds the WARP proxy to Telegram and switches it on (or switches it off if it is the current one). */
+    private static boolean isOurs(Context ctx, SharedConfig.ProxyInfo info) {
+        if (info == null || info.settings == null || !"127.0.0.1".equals(info.settings.getAddress())) {
+            return false;
+        }
+        int p = info.settings.getPort();
+        return p == LEGACY_PORT || (port > 0 && p == port) || p == prefs(ctx).getInt("proxyPort", -1);
+    }
+
+    /** Adds the WARP proxy to Telegram and switches it on, or switches it off if it is the current one. */
     private static void setProxy(final boolean on) {
+        final Context app = appContext;
+        if (app == null) {
+            return;
+        }
         MAIN.postDelayed(() -> {
             try {
                 if (ApplicationLoader.applicationContext == null) {
@@ -327,30 +394,35 @@ public class WarpTunnel {
                 }
                 SharedConfig.loadProxyList();
                 if (on) {
+                    final int p = port;
+                    if (p <= 0) {
+                        return;
+                    }
                     SharedConfig.ProxyInfo ours = null;
                     for (SharedConfig.ProxyInfo i : SharedConfig.getProxyList()) {
-                        if (isOurs(i)) {
+                        if (isOurs(app, i)) {
                             ours = i;
                             break;
                         }
                     }
+                    boolean changed = false;
                     if (ours == null) {
-                        ours = SharedConfig.addProxy(new SharedConfig.ProxyInfo(ProxySettings.builder()
-                                .setAddress("127.0.0.1")
-                                .setPort(PORT)
-                                .setUser("")
-                                .setPassword("")
-                                .setSecret("")
-                                .setType(ProxySettings.Type.SOCKS5)
-                                .build()));
+                        ours = SharedConfig.addProxy(new SharedConfig.ProxyInfo(proxySettingsFor(p)));
+                        changed = true;
+                    } else if (ours.settings.getPort() != p) {
+                        // The local port is new every time WARP connects, so the entry follows it.
+                        ours.settings = proxySettingsFor(p);
+                        SharedConfig.saveProxyList();
+                        changed = true;
                     }
-                    if (SharedConfig.currentProxy != ours || !SharedConfig.isProxyEnabled()) {
+                    prefs(app).edit().putInt("proxyPort", p).apply();
+                    if (changed || SharedConfig.currentProxy != ours || !SharedConfig.isProxyEnabled()) {
                         SharedPreferences.Editor editor = MessagesController.getGlobalMainSettings().edit();
                         ours.settings.toSharedPreferences(editor);
                         editor.commit();
                         SharedConfig.setCurrentProxy(ours);
                     }
-                } else if (isOurs(SharedConfig.currentProxy) && SharedConfig.isProxyEnabled()) {
+                } else if (isOurs(app, SharedConfig.currentProxy) && SharedConfig.isProxyEnabled()) {
                     SharedConfig.setProxyEnable(false);
                 }
             } catch (Throwable e) {
@@ -364,25 +436,20 @@ public class WarpTunnel {
     private static void launch(Context ctx, int my) throws Exception {
         String bin = ctx.getApplicationInfo().nativeLibraryDir + "/libusque.so";
         if (!new File(bin).exists()) {
-            FileLog.e("WARP: libusque.so is not part of this build");
+            lastFailure = "libusque.so is not part of this build";
+            FileLog.e("WARP: " + lastFailure);
             return;
         }
         File dir = new File(ctx.getFilesDir(), "warp");
         dir.mkdirs();
         File conf = new File(dir, "config.json");
 
-        // The program may still be running from last time.
-        if (gen == my && tunnelWorks()) {
-            onUp(ctx, my, "");
-            return;
-        }
-
         if (!conf.exists()) {
             try {
                 // Makes a free WARP account once; answers "yes" to Cloudflare's terms.
+                File log = new File(dir, "register.log");
                 ProcessBuilder rb = new ProcessBuilder(bin, "register", "-a", "-n", "telegram", "-c", conf.getPath())
-                        .directory(dir).redirectErrorStream(true)
-                        .redirectOutput(new File(dir, "register.log"));
+                        .directory(dir).redirectErrorStream(true).redirectOutput(log);
                 Process r = rb.start();
                 try {
                     OutputStream in = r.getOutputStream();
@@ -392,6 +459,9 @@ public class WarpTunnel {
                 } catch (Exception ignored) {
                 }
                 r.waitFor();
+                if (!conf.exists() || conf.length() < 20) {
+                    lastFailure = "could not create the account: " + tail(log);
+                }
             } finally {
                 // Never keep a half-made account, so the next start tries again from scratch.
                 if (conf.exists() && conf.length() < 20) {
@@ -399,7 +469,8 @@ public class WarpTunnel {
                 }
             }
             if (!conf.exists()) {
-                FileLog.e("WARP: could not create the account");
+                FileLog.e("WARP: " + lastFailure);
+                failed(ctx, my);
                 return;
             }
         }
@@ -434,14 +505,29 @@ public class WarpTunnel {
                 return;
             }
         }
-        FileLog.e("WARP: Cloudflare did not answer any way");
+        if (gen == my) {
+            failed(ctx, my);
+        }
     }
 
-    private static void onUp(Context ctx, int my, String how) {
+    /** Nothing worked: leave Telegram a direct connection and try again a bit later. */
+    private static void failed(Context ctx, int my) {
         if (gen != my) {
             return;
         }
-        via = how;
+        failCount++;
+        setProxy(false);
+        MAIN.postDelayed(APPLY, Math.min(60000L, 15000L * failCount));
+    }
+
+    private static void onUp(Context ctx, int my, int p, int w) {
+        if (gen != my) {
+            return;
+        }
+        port = p;
+        wayIdx = w;
+        failCount = 0;
+        lastFailure = "";
         running = true;
         starting = false;
         if (isAutoProxy(ctx)) {
@@ -469,40 +555,46 @@ public class WarpTunnel {
         }
     }
 
-    private static boolean tryWay(final Context ctx, File dir, File conf, String bin, int w, final int my) throws Exception {
+    private static int freePort() throws Exception {
+        try (ServerSocket s = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            return s.getLocalPort();
+        }
+    }
+
+    private static boolean tryWay(final Context ctx, File dir, File conf, String bin, final int w, final int my) throws Exception {
         Way way = WAYS[w];
         setEndpoints(conf, way.endpoint != null ? way.endpoint : "162.159.198.1",
                 way.h2 != null ? way.h2 : "162.159.198.2");
+        final int p = freePort();
+        File log = new File(dir, "usque.log");
         List<String> cmd = new ArrayList<>(Arrays.asList(
-                bin, "socks", "-b", "127.0.0.1", "-p", String.valueOf(PORT), "-c", conf.getPath(),
+                bin, "socks", "-b", "127.0.0.1", "-p", String.valueOf(p), "-c", conf.getPath(),
                 "-d", "1.1.1.1", "-d", "1.0.0.1", "--always-reconnect", "-k", "15s"));
         cmd.addAll(Arrays.asList(way.args));
-        ProcessBuilder pb = new ProcessBuilder(cmd).directory(dir).redirectErrorStream(true)
-                .redirectOutput(new File(dir, "usque.log"));
+        ProcessBuilder pb = new ProcessBuilder(cmd).directory(dir).redirectErrorStream(true).redirectOutput(log);
         pb.environment().put("GODEBUG", "netdns=cgo");
-        Process p = pb.start();
+        final Process pr = pb.start();
         synchronized (WarpTunnel.class) {
             if (gen != my) {
-                p.destroy();
+                pr.destroy();
                 return false;
             }
-            proc = p;
+            proc = pr;
         }
         long until = System.currentTimeMillis() + (way.udp ? 7000 : 15000);
         boolean up = false;
         while (System.currentTimeMillis() < until && gen == my) {
-            if (!isAlive(p)) {
+            if (!isAlive(pr)) {
                 break;
             }
-            if (tunnelWorks()) {
+            if (tunnelWorks(p)) {
                 up = true;
                 break;
             }
             Thread.sleep(500);
         }
         if (up && gen == my) {
-            final Process pr = p;
-            onUp(ctx, my, way.udp ? "UDP" : "TCP");
+            onUp(ctx, my, p, w);
             new Thread(() -> {
                 try {
                     pr.waitFor();
@@ -513,27 +605,47 @@ public class WarpTunnel {
                     wasOurs = proc == pr;
                     if (wasOurs) {
                         running = false;
-                        via = "";
+                        port = 0;
+                        wayIdx = -1;
                         proc = null;
                     }
                 }
                 // The program ended on its own: start it again after a short pause.
                 if (wasOurs && gen == my) {
+                    lastFailure = "WARP stopped by itself";
                     MAIN.postDelayed(APPLY, 3000);
                 }
             }, "warp-wait").start();
             return true;
         }
-        try {
-            p.destroy();
-        } catch (Exception ignored) {
+        if (gen == my) {
+            int code = -1;
+            try {
+                code = pr.exitValue();
+            } catch (IllegalThreadStateException ignored) {
+            }
+            lastFailure = way.label + ": " + (code >= 0 ? "(code " + code + ") " : "no answer. ") + tail(log);
         }
+        killAndWait(pr);
         synchronized (WarpTunnel.class) {
-            if (proc == p) {
+            if (proc == pr) {
                 proc = null;
             }
         }
         return false;
+    }
+
+    private static void killAndWait(Process p) {
+        try {
+            p.destroy();
+        } catch (Exception ignored) {
+        }
+        for (int i = 0; i < 20 && isAlive(p); i++) {
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException ignored) {
+            }
+        }
     }
 
     private static boolean isAlive(Process p) {
@@ -545,10 +657,40 @@ public class WarpTunnel {
         }
     }
 
+    /** Last two lines of a log file, shortened. */
+    private static String tail(File f) {
+        try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
+            long len = r.length();
+            int n = (int) Math.min(len, 4096);
+            byte[] b = new byte[n];
+            r.seek(len - n);
+            r.readFully(b);
+            String[] lines = new String(b, StandardCharsets.UTF_8).split("\n");
+            List<String> keep = new ArrayList<>();
+            for (int i = lines.length - 1; i >= 0 && keep.size() < 2; i--) {
+                String s = lines[i].trim();
+                if (!s.isEmpty()) {
+                    keep.add(0, s);
+                }
+            }
+            StringBuilder sb = new StringBuilder();
+            for (String s : keep) {
+                if (sb.length() > 0) {
+                    sb.append(" | ");
+                }
+                sb.append(s);
+            }
+            String out = sb.toString();
+            return out.length() > 160 ? out.substring(0, 160) : out;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     /** True when a SOCKS5 connection through the local server really reaches the internet. */
-    private static boolean tunnelWorks() {
+    private static boolean tunnelWorks(int p) {
         try (Socket s = new Socket()) {
-            s.connect(new InetSocketAddress("127.0.0.1", PORT), 800);
+            s.connect(new InetSocketAddress("127.0.0.1", p), 800);
             s.setSoTimeout(4000);
             OutputStream o = s.getOutputStream();
             InputStream in = s.getInputStream();
