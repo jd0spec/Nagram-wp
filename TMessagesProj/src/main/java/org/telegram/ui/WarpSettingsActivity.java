@@ -12,6 +12,7 @@ import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import org.telegram.messenger.AndroidUtilities;
+import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.R;
 import org.telegram.messenger.WarpTunnel;
 import org.telegram.ui.ActionBar.ActionBar;
@@ -95,6 +96,9 @@ public class WarpSettingsActivity extends BaseFragment {
     @Override
     public void onResume() {
         super.onResume();
+        if (ApplicationLoader.applicationContext != null) {
+            WarpTunnel.userOpened(ApplicationLoader.applicationContext);
+        }
         AndroidUtilities.cancelRunOnUIThread(refresh);
         AndroidUtilities.runOnUIThread(refresh, 1000);
         if (listAdapter != null) {
@@ -259,7 +263,7 @@ public class WarpSettingsActivity extends BaseFragment {
                     TextSettingsCell textCell = (TextSettingsCell) holder.itemView;
                     ThemeBind.textColor(textCell.getTextView(), Theme.key_windowBackgroundWhiteBlackText);
                     if (position == statusRow) {
-                        textCell.setText("Status: " + WarpTunnel.statusText(ctx) + " (tap to reconnect)", false);
+                        textCell.setText("Status: " + WarpTunnel.statusText(ctx), false);
                     } else if (position == modeRow) {
                         textCell.setText("Connection: " + modeText(ctx), false);
                     } else if (position == resetRow) {
@@ -305,7 +309,7 @@ public class WarpSettingsActivity extends BaseFragment {
                     if (position == detailRow) {
                         cell.setText(WarpTunnel.detailText(ctx));
                     } else if (position == modeInfoRow) {
-                        cell.setText("Automatic tries every way, UDP first. Tap Connection to pick UDP only or TCP only, or tick ways below. WARP then tries only the ticked ones. Changing a setting reconnects WARP.");
+                        cell.setText("Automatic tries every way, UDP first. Tap Status to reconnect. Tap Connection to pick UDP only or TCP only, or tick ways below. WARP then tries only the ticked ones. Changing a setting reconnects WARP.");
                     } else if (position == telegramInfoRow) {
                         cell.setText("Telegram connects directly while a phone-wide VPN is on (if Pause is on), and through WARP the rest of the time.");
                     } else if (position == resetInfoRow) {
